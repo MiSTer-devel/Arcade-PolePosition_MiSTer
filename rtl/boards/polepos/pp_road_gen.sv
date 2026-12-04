@@ -18,25 +18,18 @@ module pp_road_gen
     output reg  [14:0] road_rom_addr,
     input  wire [7:0]  road_rom_data,
 
-    input  wire        prom_wr,
-    input  wire [11:0] prom_addr,
-    input  wire [7:0]  prom_data,
+    // per-line road table (dispatcher ROM block, one clock read): addressed by ygen, read in G_SET0
+    output wire [7:0]  vposmod_addr,
+    input  wire [11:0] vposmod_data,
+
+    // line buffer, two RAM-pool blocks: [0] = bits 7-0, [1] = bits 9-8; port A = write, port B = scan-out read
+    output ram_pool_pkg::pram_i_t [1:0] lb_i,
+    input  ram_pool_pkg::pram_o_t [1:0] lb_o,
 
     output wire [9:0]  road_index,
     output wire        road_active
 );
-    reg [11:0] vposmod [0:255];   // POOL-EXCEPTION: 12-bit per-line road table, written and read by the road pipeline
-    always @(posedge clk) begin
-        if (prom_wr) case (prom_addr[11:8])
-            4'd5: vposmod[prom_addr[7:0]][3:0]  <= prom_data[3:0];
-            4'd6: vposmod[prom_addr[7:0]][7:4]  <= prom_data[3:0];
-            4'd7: vposmod[prom_addr[7:0]][11:8] <= prom_data[3:0];
-            default: ;
-        endcase
-    end
-
-    reg [9:0] linebuf [0:1023];   // POOL-EXCEPTION: 10-bit road line buffer (two banks), read during the write line
-    reg [2:0] xscroll_bank [0:1];   // POOL-EXCEPTION: 3-bit x 2 register pair
+    reg [2:0] xscroll_bank [0:1];   // x scroll of each line bank (two registers)
 
     localparam [3:0] G_IDLE=0, G_SET0=1, G_SET1=2, G_CHUNK=3, G_RDC=4,
                      G_RDB1=5, G_RDB2=6, G_PIX=7, G_FILL=8, G_DONE=9,
@@ -76,7 +69,7 @@ module pp_road_gen
             gstate <= G_SET0;
         end
         G_SET0: begin
-            yoffs <= ((vposmod[ygen[7:0]] + road_vscroll) >> 3) & 12'h1ff;
+            yoffs <= ((vposmod_data + road_vscroll) >> 3) & 12'h1ff;
             gstate <= G_SET0W;
         end
         G_SET0W: begin
@@ -127,7 +120,6 @@ module pp_road_gen
             gstate  <= G_PIX;
         end
         G_PIX: begin
-            linebuf[{gbank, wptr[8:0]}] <= {roadpal, roadval};
             roadval <= roadval + {3'd0, pbits_c};
             wptr    <= wptr + 9'd1;
             pix     <= pix - 4'd1;
@@ -138,7 +130,6 @@ module pp_road_gen
             end
         end
         G_FILL: begin
-            linebuf[{gbank, wptr[8:0]}] <= {roadpal, 6'd0};
             wptr <= wptr + 9'd1;
             pix  <= pix - 4'd1;
             if (pix == 4'd1) begin
@@ -159,12 +150,22 @@ module pp_road_gen
         ygen_prev <= vpos;
     end
 
+    // line buffer write: G_PIX = {roadpal, roadval}, G_FILL = {roadpal, 0}, at {gbank, wptr}
+    wire        lb_we = (gstate == G_PIX) || (gstate == G_FILL);
+    wire [9:0]  lb_wd = {roadpal, (gstate == G_PIX) ? roadval : 6'd0};
+    wire [9:0]  lb_wa = {gbank, wptr[8:0]};
+
     wire        disp_bank = vpos[0];
     wire [8:0]  rd = {1'b0, hpos[7:0]} + {6'd0, xscroll_bank[disp_bank]};
-    reg  [9:0]  road_index_r;
-    always @(posedge clk) road_index_r <= linebuf[{disp_bank, rd}];
+    wire [9:0]  lb_ra = {disp_bank, rd};
 
-    assign road_index  = road_index_r;
+    assign lb_i[0] = '{a_addr: {6'd0, lb_wa}, a_d: lb_wd[7:0], a_we: lb_we,
+                       b_addr: {6'd0, lb_ra}, b_d: 8'd0, b_we: 1'b0};
+    assign lb_i[1] = '{a_addr: {6'd0, lb_wa}, a_d: {6'd0, lb_wd[9:8]}, a_we: lb_we,
+                       b_addr: {6'd0, lb_ra}, b_d: 8'd0, b_we: 1'b0};
+
+    assign vposmod_addr = ygen[7:0];
+    assign road_index  = {lb_o[1].b_q[1:0], lb_o[0].b_q};
     assign road_active = (vpos >= 9'd128);
 
 endmodule

@@ -413,8 +413,94 @@ always @(posedge clk) begin
     engine_data <= engine_rom[engine_addr];
 end
 
-// palette PROMs (index 2, 0x000-0xFFF) load into the board's palette pipelines
+// colour PROMs, index 2: R / G / B 0x000 / 0x100 / 0x200, alpha lookup 0x300, view lookup 0x400, road table
+// 0x500-0x7FF, road lookup 0x800-0xBFF, sprite lookup 0xC00-0xFFF (all 4-bit). Every read is one clock.
 wire        prom_wr = ioctl_wr & (ioctl_index == 8'd2) & (ioctl_addr < 25'h1000);
+
+// rom11: R / G / B colour PROMs, read as {R, G, B} by the four palette pipelines in the same clock
+// (0 alpha, 1 view, 2 road, 3 sprite): one copy per reader, all written by the same load
+wire  [3:0][7:0] pal_rgb_addr;
+wire [3:0][11:0] pal_rgb_data;
+wire             pal_rgb_wr = prom_wr & (ioctl_addr[11:10] == 2'b00) & (ioctl_addr[9:8] != 2'b11);
+genvar pk;
+generate
+    for (pk = 0; pk < 4; pk = pk + 1) begin : pal_rgb
+        reg  [3:0] red   [0:255];
+        reg  [3:0] green [0:255];
+        reg  [3:0] blue  [0:255];
+        reg [11:0] q;
+        always @(posedge clk) begin
+            if (pal_rgb_wr) case (ioctl_addr[9:8])
+                2'd0: red  [ioctl_addr[7:0]] <= ioctl_dout[3:0];
+                2'd1: green[ioctl_addr[7:0]] <= ioctl_dout[3:0];
+                2'd2: blue [ioctl_addr[7:0]] <= ioctl_dout[3:0];
+                default: ;
+            endcase
+            q <= {red[pal_rgb_addr[pk]], green[pal_rgb_addr[pk]], blue[pal_rgb_addr[pk]]};
+        end
+        assign pal_rgb_data[pk] = q;
+    end
+endgenerate
+
+// rom12: alpha colour lookup PROM (256 x 4, 0x300)
+wire  [7:0] alut_addr;
+reg   [3:0] alut_data;
+reg   [3:0] alut_rom [0:255];
+always @(posedge clk) begin
+    if (prom_wr & (ioctl_addr[11:8] == 4'd3)) alut_rom[ioctl_addr[7:0]] <= ioctl_dout[3:0];
+    alut_data <= alut_rom[alut_addr];
+end
+
+// rom13: view colour lookup PROM (256 x 4, 0x400)
+wire  [7:0] vlut_addr;
+reg   [3:0] vlut_data;
+reg   [3:0] vlut_rom [0:255];
+always @(posedge clk) begin
+    if (prom_wr & (ioctl_addr[11:8] == 4'd4)) vlut_rom[ioctl_addr[7:0]] <= ioctl_dout[3:0];
+    vlut_data <= vlut_rom[vlut_addr];
+end
+
+// rom14: road colour lookup PROM (1024 x 4, 0x800-0xBFF)
+wire  [9:0] rlut_addr;
+reg   [3:0] rlut_data;
+reg   [3:0] rlut_rom [0:1023];
+always @(posedge clk) begin
+    if (prom_wr & (ioctl_addr[11:10] == 2'b10)) rlut_rom[ioctl_addr[9:0]] <= ioctl_dout[3:0];
+    rlut_data <= rlut_rom[rlut_addr];
+end
+
+// rom15: sprite colour lookup PROM (1024 x 4, 0xC00-0xFFF), read in the same clock by the sprite palette (0) and
+// the sprite generator's transparent-pen test (1): one copy per reader, both written by the same load
+wire [1:0][9:0] slut_addr;
+wire [1:0][3:0] slut_data;
+wire            slut_wr = prom_wr & (ioctl_addr[11:10] == 2'b11);
+generate
+    for (pk = 0; pk < 2; pk = pk + 1) begin : slut
+        reg [3:0] rom [0:1023];
+        reg [3:0] q;
+        always @(posedge clk) begin
+            if (slut_wr) rom[ioctl_addr[9:0]] <= ioctl_dout[3:0];
+            q <= rom[slut_addr[pk]];
+        end
+        assign slut_data[pk] = q;
+    end
+endgenerate
+
+// rom10: road vertical position table, three 256 x 4 PROMs (index 2, 0x500 / 0x600 / 0x700 = bits 3-0 / 7-4 / 11-8)
+wire  [7:0] vposmod_addr;
+reg  [11:0] vposmod_data;
+reg   [3:0] vposmod_lo  [0:255];
+reg   [3:0] vposmod_mid [0:255];
+reg   [3:0] vposmod_hi  [0:255];
+always @(posedge clk) begin
+    if (prom_wr) case (ioctl_addr[11:8])
+        4'd5: vposmod_lo [ioctl_addr[7:0]] <= ioctl_dout[3:0];
+        4'd6: vposmod_mid[ioctl_addr[7:0]] <= ioctl_dout[3:0];
+        4'd7: vposmod_hi [ioctl_addr[7:0]] <= ioctl_dout[3:0];
+        default: ;
+    endcase
+    vposmod_data <= {vposmod_hi[vposmod_addr], vposmod_mid[vposmod_addr], vposmod_lo[vposmod_addr]};
+end
 
 /////////////////////////////  Shared RAM pool  /////////////////////////////
 
@@ -426,7 +512,11 @@ wire        prom_wr = ioctl_wr & (ioctl_index == 8'd2) & (ioctl_addr < 25'h1000)
 //   block 8  (2K)  polepos: view RAM low byte      | block 9 (2K) high byte
 //     (port A = Z80 / game CPU 1 / game CPU 2 time slots, port B = video scan-out)
 //   block 10 (256) polepos: bootleg speech board RAM 0x2700-0x27FF
-localparam int RAM_BLOCKS = 11;
+//   block 11 (1K)  polepos: road line buffer bits 7-0 | block 12 (1K) bits 9-8 (two line banks; port A = road
+//     generator write, port B = scan-out read)
+//   block 13 (512) polepos: sprite line buffer bits 7-0 | block 14 (512) bits 11-8 (two line banks; port A =
+//     sprite generator clear / write, port B = scan-out read)
+localparam int RAM_BLOCKS = 15;
 
 ram_pool_pkg::pram_i_t [RAM_BLOCKS-1:0] pp_pr_i, pool_i;
 ram_pool_pkg::pram_o_t [RAM_BLOCKS-1:0] pool_o;
@@ -437,6 +527,7 @@ function automatic int ram_aw(input int n);
     case (n)
         0, 2, 3, 8, 9: ram_aw = 11;
         10:            ram_aw = 8;
+        13, 14:        ram_aw = 9;
         default:       ram_aw = 10;
     endcase
 endfunction
@@ -501,10 +592,18 @@ poleposition polepos
     .sample52_data(sample52_data),
     .engine_addr(engine_addr),
     .engine_data(engine_data),
-
-    .prom_wr(prom_wr),
-    .prom_addr(ioctl_addr[11:0]),
-    .prom_data(ioctl_dout),
+    .vposmod_addr(vposmod_addr),
+    .vposmod_data(vposmod_data),
+    .pal_rgb_addr(pal_rgb_addr),
+    .pal_rgb_data(pal_rgb_data),
+    .alut_addr(alut_addr),
+    .alut_data(alut_data),
+    .vlut_addr(vlut_addr),
+    .vlut_data(vlut_data),
+    .rlut_addr(rlut_addr),
+    .rlut_data(rlut_data),
+    .slut_addr(slut_addr),
+    .slut_data(slut_data),
 
     .prog_rom_a(prog_rom_a),
     .prog_rom_d(prog_rom_d),

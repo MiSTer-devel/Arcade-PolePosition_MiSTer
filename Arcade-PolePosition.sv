@@ -65,10 +65,12 @@ localparam CONF_STR = {
 	"P3OEG,Steering sensitivity,1.0x,0.75x,0.5x,0.25x,0.125x,1.25x,1.5x,2.0x;",
 	"P3OD,Steering direction,Normal,Reversed;",
 	"P3O9,Pedals,Digital buttons,Analog;",
-	"P3OL,Pedal axis,Left stick Y,Right stick Y;",
+	"P3O[33:32],Pedal axis,Left stick Y,Right stick Y,Wheel;",
 	"P3-;",
 	"P3-,Spinner and mouse always steer;",
 	"P3-,Analog pedals: up = gas, down = brake;",
+	"P3-,Triggers always: RT = gas, LT = brake;",
+	"P3-,Wheel: USB wheel gas + brake pedals;",
 	"-;",
 	"O2,Watchdog,On,Off;",
 	"O6,Service Mode,Off,On;",
@@ -94,7 +96,7 @@ pll pll
 
 assign clk_48 = clk_sys;
 
-wire [31:0] status;
+wire [127:0] status;
 wire  [1:0] buttons;
 wire [10:0] ps2_key;
 
@@ -119,6 +121,7 @@ wire  [7:0] ioctl_index;
 wire [15:0] joystick_0, joystick_1;
 wire [15:0] joystick_l_analog_0;
 wire [15:0] joystick_r_analog_0;
+wire  [7:0] joystick_lt_analog_0, joystick_rt_analog_0;   // analog triggers 0..255 (pedals)
 wire  [8:0] spinner_0;
 wire  [7:0] paddle_0;
 wire [24:0] ps2_mouse;
@@ -169,6 +172,8 @@ hps_io #(.CONF_STR(CONF_STR)) hps_io
 	.paddle_0(paddle_0),
 	.joystick_l_analog_0(joystick_l_analog_0),
 	.joystick_r_analog_0(joystick_r_analog_0),
+	.joystick_lt_analog_0(joystick_lt_analog_0),
+	.joystick_rt_analog_0(joystick_rt_analog_0),
 	.joystick_0(joystick_0),
 	.joystick_1(joystick_1)
 );
@@ -304,14 +309,20 @@ ctl_steer #(.RATE(1'b1)) u_steer
 wire       pedal_analog = status[9];
 wire       m_accel1 = (pedal_analog ? 1'b0 : m_up1)   | joystick_0[4];
 wire       m_brake1 = (pedal_analog ? 1'b0 : m_down1) | joystick_0[5];
-wire [7:0] pedal_y_raw  = status[21] ? joystick_r_analog_0[15:8] : joystick_l_analog_0[15:8];
+// Pedal axis: 0 left stick Y, 1 right stick Y, 2 wheel (Main_MiSTer puts a recognised wheel's gas on the left
+// stick Y and its brake on the right stick Y, pressed = negative)
+wire       pedal_wheel  = status[33:32] == 2'd2;
+wire [7:0] pedal_y_raw  = status[32] ? joystick_r_analog_0[15:8] : joystick_l_analog_0[15:8];
 wire pedal_tick;
 ctl_tick #(.MODE(0)) u_pedal_tick(.clk(clk_sys), .pause(pause_cpu), .vblank(vblank), .period(18'd0), .tick(pedal_tick));
 wire [7:0] pp_accel, pp_brake;
 ctl_pedal #(.FULL(8'h90), .RAMP(8'd16), .DZ(8'd8), .PAUSE_MODE(1)) u_pedal
 (
 	.clk(clk_sys), .pause(pause_cpu), .tick(pedal_tick), .accel_btn(m_accel1), .brake_btn(m_brake1),
-	.analog_en(pedal_analog), .axis(pedal_y_raw), .accel(pp_accel), .brake(pp_brake)
+	.analog_en(pedal_analog & ~pedal_wheel), .axis(pedal_y_raw),
+	.trig_en(1'b1), .accel_trig(joystick_rt_analog_0), .brake_trig(joystick_lt_analog_0),   // RT = gas, LT = brake
+	.wheel_en(pedal_analog & pedal_wheel), .wheel_accel(joystick_l_analog_0[15:8]), .wheel_brake(joystick_r_analog_0[15:8]),
+	.accel(pp_accel), .brake(pp_brake)
 );
 
 polepos_dispatcher polepos_dispatcher

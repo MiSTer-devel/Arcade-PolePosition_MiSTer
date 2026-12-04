@@ -19,22 +19,19 @@ module pp_sprite_gen
     output reg  [16:0] sprgfx_addr,
     input  wire [7:0]  sprgfx_data,
 
-    input  wire        prom_wr,
-    input  wire [11:0] prom_addr,
-    input  wire [7:0]  prom_data,
+    // sprite colour lookup PROM (dispatcher ROM block, one clock read): transparent pen test
+    output wire [9:0]  lut_addr,
+    input  wire [3:0]  lut_data,
+
+    // line buffer, two RAM-pool blocks: [0] = bits 7-0, [1] = bits 11-8; port A = clear / write, port B = scan-out
+    output ram_pool_pkg::pram_i_t [1:0] lb_i,
+    input  ram_pool_pkg::pram_o_t [1:0] lb_o,
 
     output wire [3:0]  sprite_pen,
     output wire [5:0]  sprite_color,
     output wire        sprite_bank,
     output wire        sprite_active
 );
-    reg [3:0] sprite_prom [0:1023];   // POOL-EXCEPTION: 4-bit sprite colour PROM copy read in the sprite pipeline
-    always @(posedge clk)
-        if (prom_wr && prom_addr[11:10]==2'b11)
-            sprite_prom[prom_addr[9:0]] <= prom_data[3:0];
-
-    reg [11:0] linebuf [0:511];   // POOL-EXCEPTION: 12-bit sprite line buffer
-
     localparam [3:0] S_IDLE=0, S_CLR=1, S_A0=2, S_A1=3, S_A2=4, S_A3=5,
                      S_CALC=6, S_CALC2=13, S_SCALE=7, S_DSET=8, S_FLO=9,
                      S_FHI=10, S_PIX=11, S_DONE=12,
@@ -81,16 +78,22 @@ module pp_sprite_gen
     wire p2b = sprgfx_data[3'd7 - {1'b0, cq}];
     wire p3b = sprgfx_data[3'd3 - {1'b0, cq}];
     wire [3:0] pen = {p0b, p1b, p2b, p3b};
-    wire pen_transp = (sprite_prom[{color, pen}] == 4'hF);
+    // S_PIX reads the lookup PROM at {color, pen}; the pixel waits one clock in pend_* for the answer and is
+    // written then, if opaque (S_PIX states are four clocks apart, so pending writes never overlap)
+    assign lut_addr = {color, pen};
+    reg         pend;
+    reg  [8:0]  pend_a;
+    reg  [11:0] pend_d;
+    wire        lb_pix = pend && (lut_data != 4'hF);
 
     wire [7:0] siz_sum = {1'b0, siz} + 8'd1 + {2'd0, sizex};
     wire       siz_carry = siz_sum[6];
 
     always @(posedge clk) begin
+        pend <= 1'b0;
         case (st)
         S_IDLE: ;
-        S_CLR: begin
-            linebuf[{gbank, clr_i[7:0]}] <= 12'd0;
+        S_CLR: if (!lb_pix) begin   // a pending pixel owns the write port this clock: the clear waits one
             clr_i <= clr_i + 9'd1;
             if (clr_i[7:0] == 8'hff) begin spr <= 6'd0; attr_sel <= 2'd0; st <= S_A0; end
         end
@@ -128,8 +131,9 @@ module pp_sprite_gen
         S_FLOW: begin sprgfx_addr <= byte_lo_a + hi_off;    st <= S_FHI;  end
         S_FHI:  begin byte_lo    <= sprgfx_data;            st <= S_PIX;  end
         S_PIX: begin
-            if (xx < 10'h100 && !pen_transp)
-                linebuf[{gbank, xx[7:0]}] <= {1'b1, bank, color, pen};
+            pend   <= (xx < 10'h100);
+            pend_a <= {gbank, xx[7:0]};
+            pend_d <= {1'b1, bank, color, pen};
             offs <= offs + 7'd1;
             siz  <= siz_sum[5:0];
             if (siz_carry) xx <= (xx + 10'd1) & 10'h3ff;
@@ -152,8 +156,20 @@ module pp_sprite_gen
         ygen_prev <= vpos;
     end
 
+    // line buffer write: a pending opaque pixel at pend_a, else S_CLR clears {gbank, clr_i}
+    wire        lb_clr = (st == S_CLR) && !lb_pix;
+    wire [8:0]  lb_wa  = lb_pix ? pend_a : {gbank, clr_i[7:0]};
+    wire [11:0] lb_wd  = lb_pix ? pend_d : 12'd0;
+
     wire        disp_bank = vpos[0];
-    wire [11:0] oent = linebuf[{disp_bank, hpos[7:0]}];
+    wire [8:0]  lb_ra = {disp_bank, hpos[7:0]};
+
+    assign lb_i[0] = '{a_addr: {7'd0, lb_wa}, a_d: lb_wd[7:0], a_we: lb_clr | lb_pix,
+                       b_addr: {7'd0, lb_ra}, b_d: 8'd0, b_we: 1'b0};
+    assign lb_i[1] = '{a_addr: {7'd0, lb_wa}, a_d: {4'd0, lb_wd[11:8]}, a_we: lb_clr | lb_pix,
+                       b_addr: {7'd0, lb_ra}, b_d: 8'd0, b_we: 1'b0};
+
+    wire [11:0] oent = {lb_o[1].b_q[3:0], lb_o[0].b_q};
     assign sprite_active = oent[11];
     assign sprite_bank   = oent[10];
     assign sprite_color  = oent[9:4];

@@ -35,10 +35,21 @@ module poleposition
     input  wire  [7:0] sample52_data,
     output wire [13:0] engine_addr,
     input  wire  [7:0] engine_data,
+    output wire  [7:0] vposmod_addr,
+    input  wire [11:0] vposmod_data,
 
-    input  wire        prom_wr,
-    input  wire [11:0] prom_addr,
-    input  wire  [7:0] prom_data,
+    // colour PROMs (dispatcher ROM blocks, one clock reads): {R, G, B} per palette pipeline (0 alpha, 1 view,
+    // 2 road, 3 sprite), alpha / view / road lookups, sprite lookup (0 sprite palette, 1 sprite generator)
+    output wire  [3:0][7:0] pal_rgb_addr,
+    input  wire [3:0][11:0] pal_rgb_data,
+    output wire       [7:0] alut_addr,
+    input  wire       [3:0] alut_data,
+    output wire       [7:0] vlut_addr,
+    input  wire       [3:0] vlut_data,
+    output wire       [9:0] rlut_addr,
+    input  wire       [3:0] rlut_data,
+    output wire  [1:0][9:0] slut_addr,
+    input  wire  [1:0][3:0] slut_data,
     output wire [13:0] prog_rom_a,
     input  wire  [7:0] prog_rom_d,
     output wire [13:0] sub1_rom_a,
@@ -116,8 +127,8 @@ module poleposition
     output chip_pool_pkg::tms5220rsws_i_t tms5220rsws_0_i,
     input  chip_pool_pkg::tms5220rsws_o_t tms5220rsws_0_o,
 
-    output ram_pool_pkg::pram_i_t [10:0] pr_i,
-    input  ram_pool_pkg::pram_o_t [10:0] pr_o
+    output ram_pool_pkg::pram_i_t [14:0] pr_i,
+    input  ram_pool_pkg::pram_o_t [14:0] pr_o
 );
 
     reg  [3:0] cen_cnt = 4'd0;
@@ -170,10 +181,14 @@ module poleposition
         .view_gfx_addr(view_gfx_addr), .view_gfx_data(view_gfx_data), .view_hscroll(hscroll),
         .road_scan_addr(road_scan_addr), .road_scan_dout(road_scan_dout),
         .road_rom_addr(road_rom_addr), .road_rom_data(road_rom_data), .road_vscroll(road_vscroll),
+        .vposmod_addr(vposmod_addr), .vposmod_data(vposmod_data), .road_lb_i(pr_i[12:11]), .road_lb_o(pr_o[12:11]),
+        .spr_lb_i(pr_i[14:13]), .spr_lb_o(pr_o[14:13]),
         .sprite_scan_addr(sprite_scan_addr), .sprite_scan_dout(sprite_scan_dout),
         .scalelut_addr(scalelut_addr), .scalelut_data(scalelut_data),
         .sprgfx_addr(sprgfx_addr), .sprgfx_data(sprgfx_data),
-        .prom_wr(prom_wr), .prom_addr(prom_addr), .prom_data(prom_data),
+        .pal_rgb_addr(pal_rgb_addr), .pal_rgb_data(pal_rgb_data), .alut_addr(alut_addr), .alut_data(alut_data),
+        .vlut_addr(vlut_addr), .vlut_data(vlut_data), .rlut_addr(rlut_addr), .rlut_data(rlut_data),
+        .slut_addr(slut_addr), .slut_data(slut_data),
         .r(bru_r), .g(bru_g), .b(bru_b)
     );
 
